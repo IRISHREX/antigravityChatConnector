@@ -32,7 +32,28 @@ const SHARED_SECRET = process.env.SHARED_SECRET || '';
 const DATA_DIR = path.join(__dirname, 'data');
 const DATA_FILE = path.join(DATA_DIR, 'messages.json');
 const PUBLIC_DIR = path.join(__dirname, 'public');
+const CONNECTOR_STALE_MS = 35000;
+const MAX_TEXT_LENGTH = 50000;
+const MAX_FIELD_LENGTH = 500;
+const SAFE_IMAGE_TYPES = new Set([
+  'image/png',
+  'image/jpeg',
+  'image/jpg',
+  'image/webp',
+  'image/gif',
+  'image/bmp',
+  'image/avif',
+  'image/heic',
+  'image/heif',
+]);
 const s3 = createS3Client();
+
+class HttpError extends Error {
+  constructor(status, message) {
+    super(message);
+    this.status = status;
+  }
+}
 
 if (!SHARED_SECRET) {
   console.warn('[WARN] SHARED_SECRET is not set! Set SHARED_SECRET in your environment or .env file.');
@@ -44,7 +65,14 @@ if (!s3.enabled) {
 // Persistent message store
 let messages = [];
 let connectorStatus = null;
+let lastConnectorOnline = false;
 const sseClients = new Set();
+
+function isConnectorOnline() {
+  return Boolean(
+    connectorStatus && Date.now() - new Date(connectorStatus.lastSeen).getTime() < CONNECTOR_STALE_MS
+  );
+}
 
 function loadMessages() {
   try {
@@ -64,7 +92,9 @@ function loadMessages() {
 function saveMessages() {
   try {
     fs.mkdirSync(DATA_DIR, { recursive: true });
-    fs.writeFileSync(DATA_FILE, JSON.stringify(messages, null, 2), 'utf8');
+    const tmpFile = `${DATA_FILE}.tmp`;
+    fs.writeFileSync(tmpFile, JSON.stringify(messages, null, 2), 'utf8');
+    fs.renameSync(tmpFile, DATA_FILE);
   } catch (err) {
     console.error('[ERROR] Failed to save messages:', err.message);
   }
@@ -114,11 +144,21 @@ function requireAuth(req, res, urlObj) {
   return true;
 }
 
+function safeDecodeURIComponent(value) {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return null;
+  }
+}
+
 function sendJson(res, status, obj) {
   const body = JSON.stringify(obj);
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
+    'X-Content-Type-Options': 'nosniff',
+    'Referrer-Policy': 'no-referrer',
   });
   res.end(body);
 }
@@ -126,25 +166,39 @@ function sendJson(res, status, obj) {
 function readJsonBody(req, maxBytes = 15 * 1024 * 1024) {
   return new Promise((resolve, reject) => {
     let total = 0;
+    let settled = false;
     const chunks = [];
     req.on('data', (chunk) => {
+      if (settled) return;
       total += chunk.length;
       if (total > maxBytes) {
-        reject(new Error('Payload too large'));
+        settled = true;
+        reject(new HttpError(413, 'Payload too large'));
         req.destroy();
         return;
       }
       chunks.push(chunk);
     });
     req.on('end', () => {
+      if (settled) return;
+      settled = true;
       if (chunks.length === 0) return resolve({});
       try {
-        resolve(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+        const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          reject(new HttpError(400, 'JSON body must be an object'));
+          return;
+        }
+        resolve(parsed);
       } catch {
-        reject(new Error('Invalid JSON body'));
+        reject(new HttpError(400, 'Invalid JSON body'));
       }
     });
-    req.on('error', reject);
+    req.on('error', (err) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    });
   });
 }
 
@@ -165,10 +219,17 @@ function sanitizeAttachments(raw) {
     });
 }
 
-function serveStatic(req, res, pathname) {
-  const safePath = pathname === '/' ? 'index.html' : pathname.replace(/^\/+/, '');
+function serveStatic(req, res, pathname, headOnly = false) {
+  const decoded = safeDecodeURIComponent(pathname);
+  if (decoded === null) {
+    res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
+    res.end('Bad request');
+    return;
+  }
+  const safePath = decoded === '/' ? 'index.html' : decoded.replace(/^\/+/, '');
   const fullPath = path.resolve(PUBLIC_DIR, safePath);
-  if (!fullPath.startsWith(PUBLIC_DIR) || !fs.existsSync(fullPath) || fs.statSync(fullPath).isDirectory()) {
+  const insidePublic = fullPath === PUBLIC_DIR || fullPath.startsWith(PUBLIC_DIR + path.sep);
+  if (!insidePublic || !fs.existsSync(fullPath) || fs.statSync(fullPath).isDirectory()) {
     res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
     res.end('Not found');
     return;
@@ -187,30 +248,58 @@ function serveStatic(req, res, pathname) {
     '.gif': 'image/gif',
   }[ext] || 'application/octet-stream';
 
-  res.writeHead(200, { 'Content-Type': mime });
+  res.writeHead(200, {
+    'Content-Type': mime,
+    'X-Content-Type-Options': 'nosniff',
+    'Referrer-Policy': 'no-referrer',
+  });
+  if (headOnly) {
+    res.end();
+    return;
+  }
   fs.createReadStream(fullPath).pipe(res);
 }
 
 loadMessages();
 
+// Notify SSE clients if connector transitions from online to offline due to stale heartbeat
+setInterval(() => {
+  if (!connectorStatus || sseClients.size === 0) return;
+  const online = isConnectorOnline();
+  if (lastConnectorOnline && !online) {
+    lastConnectorOnline = false;
+    broadcast('connector', { online: false, s3Enabled: s3.enabled, ...connectorStatus });
+  }
+}, 10000).unref();
+
 const server = http.createServer(async (req, res) => {
-  const urlObj = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+  let urlObj;
+  try {
+    urlObj = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
+  } catch {
+    return sendJson(res, 400, { error: 'Invalid request URL.' });
+  }
   const { pathname } = urlObj;
   const method = req.method || 'GET';
 
   try {
     // Public health check for Render
-    if (method === 'GET' && pathname === '/health') {
+    if ((method === 'GET' || method === 'HEAD') && pathname === '/health') {
       const pending = messages.filter((m) => m.role === 'user' && m.status === 'pending').length;
       const running = messages.filter((m) => m.role === 'user' && m.status === 'running').length;
-      return sendJson(res, 200, {
+      const payload = {
         status: 'ok',
         configured: Boolean(SHARED_SECRET),
         s3Enabled: s3.enabled,
         total: messages.length,
         pending,
         running,
-      });
+      };
+      if (method === 'HEAD') {
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+        return res.end();
+      }
+      return sendJson(res, 200, payload);
     }
 
     // All /api/* endpoints require the shared secret token
@@ -230,7 +319,10 @@ const server = http.createServer(async (req, res) => {
         if (!dataBase64) {
           return sendJson(res, 400, { error: 'dataBase64 is required.' });
         }
-        const cleanBase64 = dataBase64.replace(/^data:[^;]+;base64,/, '');
+        const cleanBase64 = dataBase64.replace(/^data:[^;]+;base64,/, '').replace(/\s+/g, '');
+        if (!cleanBase64 || !/^[A-Za-z0-9+/]+={0,2}$/.test(cleanBase64)) {
+          return sendJson(res, 400, { error: 'Invalid base64 image data.' });
+        }
         const buffer = Buffer.from(cleanBase64, 'base64');
         if (buffer.length === 0) {
           return sendJson(res, 400, { error: 'Empty file data.' });
@@ -240,9 +332,8 @@ const server = http.createServer(async (req, res) => {
         }
         const rawName = typeof body.filename === 'string' ? body.filename : 'image.png';
         const safeName = rawName.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 80) || 'image.png';
-        const contentType = typeof body.contentType === 'string' && body.contentType.trim()
-          ? body.contentType.trim()
-          : 'application/octet-stream';
+        const rawContentType = typeof body.contentType === 'string' ? body.contentType.split(';')[0].trim().toLowerCase() : '';
+        const contentType = SAFE_IMAGE_TYPES.has(rawContentType) ? rawContentType : 'application/octet-stream';
         const datePrefix = new Date().toISOString().slice(0, 10);
         const key = `uploads/${datePrefix}/${crypto.randomUUID()}-${safeName}`;
 
@@ -262,16 +353,22 @@ const server = http.createServer(async (req, res) => {
         if (!s3.enabled) {
           return sendJson(res, 503, { error: 'S3 is not configured on this server.' });
         }
-        const key = decodeURIComponent(mediaMatch[1]);
+        const key = safeDecodeURIComponent(mediaMatch[1]);
         if (!key || key.includes('..')) {
           return sendJson(res, 400, { error: 'Invalid media key.' });
         }
         try {
           const obj = await s3.getObject(key);
+          const mediaType = SAFE_IMAGE_TYPES.has((obj.contentType || '').split(';')[0].trim().toLowerCase())
+            ? obj.contentType
+            : 'application/octet-stream';
           res.writeHead(200, {
-            'Content-Type': obj.contentType,
+            'Content-Type': mediaType,
             'Content-Length': obj.buffer.length,
             'Cache-Control': 'private, max-age=86400',
+            'X-Content-Type-Options': 'nosniff',
+            'Content-Security-Policy': "default-src 'none'",
+            'Referrer-Policy': 'no-referrer',
           });
           res.end(obj.buffer);
         } catch (err) {
@@ -281,9 +378,7 @@ const server = http.createServer(async (req, res) => {
       }
 
       if (method === 'GET' && pathname === '/api/connector/status') {
-        const online = Boolean(
-          connectorStatus && Date.now() - new Date(connectorStatus.lastSeen).getTime() < 35000
-        );
+        const online = isConnectorOnline();
         return sendJson(res, 200, { online, s3Enabled: s3.enabled, ...(connectorStatus || {}) });
       }
 
@@ -291,10 +386,11 @@ const server = http.createServer(async (req, res) => {
         const body = await readJsonBody(req).catch(() => ({}));
         connectorStatus = {
           lastSeen: new Date().toISOString(),
-          defaultProject: body.defaultProject || '',
+          defaultProject: typeof body.defaultProject === 'string' ? body.defaultProject.slice(0, MAX_FIELD_LENGTH) : '',
           projects: Array.isArray(body.projects) ? body.projects : [],
-          machine: body.machine || '',
+          machine: typeof body.machine === 'string' ? body.machine.slice(0, MAX_FIELD_LENGTH) : '',
         };
+        lastConnectorOnline = true;
         broadcast('connector', { online: true, s3Enabled: s3.enabled, ...connectorStatus });
         return sendJson(res, 200, { ok: true });
       }
@@ -318,13 +414,16 @@ const server = http.createServer(async (req, res) => {
       if (method === 'POST' && pathname === '/api/messages') {
         const body = await readJsonBody(req);
         const text = typeof body.text === 'string' ? body.text.trim() : '';
+        if (text.length > MAX_TEXT_LENGTH) {
+          return sendJson(res, 400, { error: `Message text exceeds ${MAX_TEXT_LENGTH} characters.` });
+        }
         const attachments = sanitizeAttachments(body.attachments);
         if (!text && attachments.length === 0) {
           return sendJson(res, 400, { error: 'Message text or at least one image is required.' });
         }
-        const project = typeof body.project === 'string' ? body.project.trim() : '';
-        const projectId = typeof body.projectId === 'string' ? body.projectId.trim() : '';
-        const projectPath = typeof body.projectPath === 'string' ? body.projectPath.trim() : '';
+        const project = typeof body.project === 'string' ? body.project.trim().slice(0, MAX_FIELD_LENGTH) : '';
+        const projectId = typeof body.projectId === 'string' ? body.projectId.trim().slice(0, MAX_FIELD_LENGTH) : '';
+        const projectPath = typeof body.projectPath === 'string' ? body.projectPath.trim().slice(0, MAX_FIELD_LENGTH) : '';
         const msg = {
           id: crypto.randomUUID(),
           role: 'user',
@@ -345,7 +444,8 @@ const server = http.createServer(async (req, res) => {
 
       const claimMatch = pathname.match(/^\/api\/messages\/([^/]+)\/claim$/);
       if (method === 'POST' && claimMatch) {
-        const id = decodeURIComponent(claimMatch[1]);
+        const id = safeDecodeURIComponent(claimMatch[1]);
+        if (!id) return sendJson(res, 400, { error: 'Invalid message ID.' });
         const msg = messages.find((m) => m.id === id && m.role === 'user');
         if (!msg) return sendJson(res, 404, { error: 'Message not found.' });
         if (msg.status !== 'pending' && msg.status !== 'running') {
@@ -362,11 +462,15 @@ const server = http.createServer(async (req, res) => {
 
       const replyMatch = pathname.match(/^\/api\/messages\/([^/]+)\/reply$/);
       if (method === 'POST' && replyMatch) {
-        const id = decodeURIComponent(replyMatch[1]);
+        const id = safeDecodeURIComponent(replyMatch[1]);
+        if (!id) return sendJson(res, 400, { error: 'Invalid message ID.' });
         const parent = messages.find((m) => m.id === id && m.role === 'user');
         if (!parent) return sendJson(res, 404, { error: 'Parent message not found.' });
         const body = await readJsonBody(req);
         const text = typeof body.text === 'string' ? body.text.trim() : '';
+        if (text.length > MAX_TEXT_LENGTH) {
+          return sendJson(res, 400, { error: `Reply text exceeds ${MAX_TEXT_LENGTH} characters.` });
+        }
         const attachments = sanitizeAttachments(body.attachments);
         if (!text && attachments.length === 0) {
           return sendJson(res, 400, { error: 'Reply text or attachments required.' });
@@ -400,6 +504,7 @@ const server = http.createServer(async (req, res) => {
           'Cache-Control': 'no-cache',
           Connection: 'keep-alive',
           'X-Accel-Buffering': 'no',
+          'Referrer-Policy': 'no-referrer',
         });
         res.write(`event: connected\ndata: ${JSON.stringify({ at: new Date().toISOString() })}\n\n`);
         sseClients.add(res);
@@ -411,10 +516,12 @@ const server = http.createServer(async (req, res) => {
             sseClients.delete(res);
           }
         }, 25000);
-        req.on('close', () => {
+        const cleanup = () => {
           clearInterval(keepAlive);
           sseClients.delete(res);
-        });
+        };
+        req.on('close', cleanup);
+        res.on('error', cleanup);
         return;
       }
 
@@ -422,12 +529,18 @@ const server = http.createServer(async (req, res) => {
     }
 
     // Serve static frontend files
-    if (method === 'GET') {
-      return serveStatic(req, res, pathname);
+    if (method === 'GET' || method === 'HEAD') {
+      return serveStatic(req, res, pathname, method === 'HEAD');
     }
 
     sendJson(res, 405, { error: 'Method not allowed.' });
   } catch (err) {
+    if (err instanceof HttpError) {
+      if (!res.headersSent) {
+        return sendJson(res, err.status, { error: err.message });
+      }
+      return;
+    }
     console.error('[ERROR]', err);
     if (!res.headersSent) {
       sendJson(res, 500, { error: err.message || 'Internal server error.' });
