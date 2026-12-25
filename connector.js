@@ -34,16 +34,58 @@ const ANTIGRAVITY_LS_ADDRESS = process.env.ANTIGRAVITY_LS_ADDRESS || '';
 const ANTIGRAVITY_CSRF_TOKEN = process.env.ANTIGRAVITY_CSRF_TOKEN || '';
 const DEFAULT_PROJECT_ID = process.env.ANTIGRAVITY_PROJECT_ID || '';
 const DEFAULT_PROJECT_NAME = process.env.ANTIGRAVITY_PROJECT_NAME || '';
+const PROJECTS_DIR = process.env.PROJECTS_DIR || path.dirname(__dirname);
+const DOWNLOADS_DIR = path.join(__dirname, 'downloads');
 const DRY_RUN = String(process.env.DRY_RUN || '').toLowerCase() === 'true';
 
-let projects = [];
-if (process.env.PROJECTS_JSON) {
-  try {
-    const parsed = JSON.parse(process.env.PROJECTS_JSON);
-    if (Array.isArray(parsed)) projects = parsed;
-  } catch (err) {
-    console.warn('[WARN] Could not parse PROJECTS_JSON:', err.message);
+function discoverProjects() {
+  const list = [];
+  const seen = new Set();
+
+  // 1. Auto-scan PROJECTS_DIR for local project folders
+  if (PROJECTS_DIR && fs.existsSync(PROJECTS_DIR)) {
+    try {
+      const entries = fs.readdirSync(PROJECTS_DIR, { withFileTypes: true });
+      for (const entry of entries) {
+        if (!entry.isDirectory()) continue;
+        if (entry.name.startsWith('.') || entry.name === 'node_modules') continue;
+        const key = entry.name.toLowerCase();
+        if (seen.has(key)) continue;
+        seen.add(key);
+        list.push({
+          name: entry.name,
+          path: path.join(PROJECTS_DIR, entry.name),
+        });
+      }
+    } catch (err) {
+      console.warn('[WARN] Could not scan PROJECTS_DIR:', err.message);
+    }
   }
+
+  // 2. Merge optional PROJECTS_JSON overrides/additions
+  if (process.env.PROJECTS_JSON) {
+    try {
+      const parsed = JSON.parse(process.env.PROJECTS_JSON);
+      if (Array.isArray(parsed)) {
+        for (const p of parsed) {
+          if (!p || (!p.name && !p.id)) continue;
+          const label = p.name || p.id;
+          const key = label.toLowerCase();
+          if (seen.has(key)) {
+            const idx = list.findIndex((item) => item.name.toLowerCase() === key);
+            if (idx >= 0) list[idx] = { ...list[idx], ...p };
+          } else {
+            seen.add(key);
+            list.push(p);
+          }
+        }
+      }
+    } catch (err) {
+      console.warn('[WARN] Could not parse PROJECTS_JSON:', err.message);
+    }
+  }
+
+  return list.sort((a, b) => (a.name || a.id).localeCompare(b.name || b.id));
 }
 
 if (!SHARED_SECRET) {
@@ -75,7 +117,36 @@ async function relayFetch(route, options = {}) {
   return res.json();
 }
 
+async function downloadAttachments(msg) {
+  const localFiles = [];
+  if (!Array.isArray(msg.attachments) || msg.attachments.length === 0) return localFiles;
+  fs.mkdirSync(DOWNLOADS_DIR, { recursive: true });
+  for (const att of msg.attachments) {
+    try {
+      const targetUrl = att.url.startsWith('http')
+        ? att.url
+        : `${RELAY_URL}${att.url}`;
+      const res = await fetch(targetUrl, {
+        headers: { Authorization: `Bearer ${SHARED_SECRET}` },
+      });
+      if (!res.ok) {
+        console.warn(`[WARN] Failed to download attachment ${att.filename}: ${res.status}`);
+        continue;
+      }
+      const buffer = Buffer.from(await res.arrayBuffer());
+      const safeName = (att.filename || 'image.png').replace(/[^a-zA-Z0-9._-]/g, '_');
+      const localPath = path.join(DOWNLOADS_DIR, `${msg.id.slice(0, 8)}-${safeName}`);
+      fs.writeFileSync(localPath, buffer);
+      localFiles.push({ filename: safeName, localPath, contentType: att.contentType });
+    } catch (err) {
+      console.warn(`[WARN] Error downloading attachment ${att.filename}:`, err.message);
+    }
+  }
+  return localFiles;
+}
+
 async function sendHeartbeat() {
+  const projects = discoverProjects();
   try {
     await relayFetch('/api/connector/heartbeat', {
       method: 'POST',
@@ -90,32 +161,50 @@ async function sendHeartbeat() {
   }
 }
 
-function buildTaskPrompt(msg) {
-  const projectLine = msg.project
-    ? `Target project requested by user: ${msg.project}`
-    : DEFAULT_PROJECT_NAME
-      ? `Default target project: ${DEFAULT_PROJECT_NAME}`
-      : 'Target project: current default project';
-
-  return [
+function buildTaskPrompt(msg, localFiles) {
+  const lines = [
     'This task arrived from the user via their personal Render Chat Connector.',
-    projectLine,
-    '',
-    'User message:',
-    msg.text,
+  ];
+
+  if (msg.project) {
+    lines.push(`Target project requested by user: ${msg.project}`);
+  } else if (DEFAULT_PROJECT_NAME) {
+    lines.push(`Default target project: ${DEFAULT_PROJECT_NAME}`);
+  }
+  if (msg.projectPath) {
+    lines.push(`Target project folder path: ${msg.projectPath}`);
+  }
+
+  lines.push('', 'User message:', msg.text);
+
+  if (localFiles.length > 0) {
+    lines.push('', 'Attached image(s) downloaded locally (inspect with read_file):');
+    for (const f of localFiles) {
+      lines.push(`- ${f.localPath} (${f.filename})`);
+    }
+  }
+
+  lines.push(
     '',
     'When you complete the task, send your concise final report back to the user chat by making a POST request to:',
     `${RELAY_URL}/api/messages/${msg.id}/reply`,
     'with headers:',
-    `  Content-Type: application/json`,
+    '  Content-Type: application/json',
     `  Authorization: Bearer ${SHARED_SECRET}`,
     'and JSON body:',
     '  {"text": "<your final report>", "status": "done"}',
-    'If you cannot complete the task, POST with "status": "error" and explain why.',
-  ].join('\n');
+    '',
+    'If you want to send a screenshot/image back to the user:',
+    `1. Base64-encode the image and POST to ${RELAY_URL}/api/upload with JSON {"filename":"shot.png","contentType":"image/png","dataBase64":"<base64>"} and the same Authorization header.`,
+    '2. Include the returned "attachment" object inside an "attachments": [<attachment>] array in your /reply JSON body.',
+    '',
+    'If you cannot complete the task, POST with "status": "error" and explain why.'
+  );
+
+  return lines.join('\n');
 }
 
-async function createAntigravityConversation(msg) {
+async function createAntigravityConversation(msg, localFiles) {
   const projectTag = msg.project || DEFAULT_PROJECT_NAME || '';
   const shortText = msg.text.replace(/\s+/g, ' ').slice(0, 48);
   const title = projectTag ? `[${projectTag}] ${shortText}` : shortText;
@@ -124,7 +213,7 @@ async function createAntigravityConversation(msg) {
     title,
     model: ANTIGRAVITY_MODEL,
     tags: ['chat-connector'],
-    prompt: [{ text: buildTaskPrompt(msg) }],
+    prompt: [{ text: buildTaskPrompt(msg, localFiles) }],
   };
 
   const targetProjectId = msg.projectId || DEFAULT_PROJECT_ID;
@@ -156,14 +245,19 @@ async function createAntigravityConversation(msg) {
 async function handlePendingMessage(msg) {
   console.log(`[TASK] Picked up message ${msg.id}: "${msg.text.slice(0, 80)}"${msg.project ? ` (project: ${msg.project})` : ''}`);
 
-  // Atomically claim the message so it won't be picked up twice
   await relayFetch(`/api/messages/${encodeURIComponent(msg.id)}/claim`, {
     method: 'POST',
     body: JSON.stringify({}),
   });
 
+  const localFiles = await downloadAttachments(msg);
+  if (localFiles.length > 0) {
+    console.log(`[FILES] Downloaded ${localFiles.length} attachment(s) for ${msg.id}`);
+  }
+
   if (DRY_RUN) {
-    const report = `[DRY_RUN] Received task${msg.project ? ` for project "${msg.project}"` : ''}: "${msg.text}"`;
+    const report = `[DRY_RUN] Received task${msg.project ? ` for project "${msg.project}"` : ''}: "${msg.text}"` +
+      (localFiles.length ? ` (${localFiles.length} image(s) downloaded)` : '');
     await relayFetch(`/api/messages/${encodeURIComponent(msg.id)}/reply`, {
       method: 'POST',
       body: JSON.stringify({ text: report, status: 'done', conversationId: 'dry-run-conv' }),
@@ -173,7 +267,7 @@ async function handlePendingMessage(msg) {
   }
 
   try {
-    const conv = await createAntigravityConversation(msg);
+    const conv = await createAntigravityConversation(msg, localFiles);
     const convId = conv && conv.id ? conv.id : '';
     console.log(`[STARTED] Conversation created: ${convId}`);
     if (convId) {
@@ -211,13 +305,13 @@ async function pollOnce() {
   }
 }
 
-console.log(`Antigravity Local Connector started.`);
-console.log(`  Relay URL: ${RELAY_URL}`);
-console.log(`  Model:     ${ANTIGRAVITY_MODEL}`);
-console.log(`  Dry Run:   ${DRY_RUN}`);
-if (DEFAULT_PROJECT_NAME || DEFAULT_PROJECT_ID) {
-  console.log(`  Default Project: ${DEFAULT_PROJECT_NAME || DEFAULT_PROJECT_ID}`);
-}
+const initialProjects = discoverProjects();
+console.log('Antigravity Local Connector started.');
+console.log(`  Relay URL:    ${RELAY_URL}`);
+console.log(`  Model:        ${ANTIGRAVITY_MODEL}`);
+console.log(`  Dry Run:      ${DRY_RUN}`);
+console.log(`  Projects Dir: ${PROJECTS_DIR}`);
+console.log(`  Found (${initialProjects.length}): ${initialProjects.map((p) => p.name).join(', ')}`);
 
 sendHeartbeat();
 pollOnce();

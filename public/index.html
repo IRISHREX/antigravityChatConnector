@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, viewport-fit=cover" />
   <title>Antigravity Chat Connector</title>
   <style>
     :root {
@@ -21,44 +21,68 @@
       --err: #f87171;
     }
     * { box-sizing: border-box; }
-    body {
+    html, body {
       margin: 0;
+      padding: 0;
+      width: 100%;
+      max-width: 100vw;
+      overflow-x: hidden;
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
       background: var(--bg);
       color: var(--text);
       height: 100dvh;
+    }
+    body {
       display: flex;
       flex-direction: column;
     }
     header {
       background: var(--panel);
       border-bottom: 1px solid var(--border);
-      padding: 12px 16px;
+      padding: 10px 12px;
       display: flex;
+      flex-wrap: wrap;
       align-items: center;
       justify-content: space-between;
-      gap: 12px;
+      gap: 8px;
+      width: 100%;
+      flex-shrink: 0;
     }
     .brand {
       display: flex;
       align-items: center;
-      gap: 10px;
+      gap: 8px;
       font-weight: 600;
-      font-size: 15px;
+      font-size: 14px;
+      min-width: 0;
+    }
+    .brand-title {
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
     }
     .dot {
       width: 9px;
       height: 9px;
       border-radius: 50%;
       background: var(--muted);
+      flex-shrink: 0;
       transition: background 0.2s;
     }
     .dot.live { background: var(--ok); box-shadow: 0 0 8px var(--ok); }
     .dot.error { background: var(--err); }
     .header-actions {
       display: flex;
-      gap: 8px;
+      gap: 6px;
       align-items: center;
+      flex-shrink: 0;
+    }
+    .connector-bar {
+      width: 100%;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
     }
     .connector-pill {
       font-size: 11px;
@@ -68,40 +92,13 @@
       background: var(--panel-2);
       color: var(--muted);
       white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      max-width: 100%;
     }
     .connector-pill.online {
       border-color: rgba(52, 211, 153, 0.45);
       color: var(--ok);
-    }
-    .project-bar {
-      max-width: 860px;
-      margin: 0 auto 8px;
-      display: flex;
-      align-items: center;
-      gap: 8px;
-      font-size: 12px;
-      color: var(--muted);
-    }
-    select {
-      font: inherit;
-      font-size: 12px;
-      background: var(--bg);
-      color: var(--text);
-      border: 1px solid var(--border);
-      border-radius: 8px;
-      padding: 5px 8px;
-      outline: none;
-    }
-    select:focus { border-color: var(--accent); }
-    .project-tag {
-      display: inline-block;
-      font-size: 10px;
-      color: #a9c6ff;
-      background: rgba(79, 140, 255, 0.16);
-      border: 1px solid rgba(79, 140, 255, 0.25);
-      border-radius: 6px;
-      padding: 1px 6px;
-      margin-bottom: 6px;
     }
     button {
       font: inherit;
@@ -110,9 +107,10 @@
       background: var(--panel-2);
       color: var(--text);
       border-radius: 8px;
-      padding: 6px 12px;
-      font-size: 13px;
+      padding: 6px 10px;
+      font-size: 12px;
       transition: background 0.15s, border-color 0.15s;
+      white-space: nowrap;
     }
     button:hover { border-color: var(--accent); }
     button.primary {
@@ -144,7 +142,7 @@
     }
     .auth-card h2 { margin: 0; font-size: 18px; }
     .auth-card p { margin: 0; color: var(--muted); font-size: 13px; line-height: 1.5; }
-    input[type="password"], input[type="text"], textarea {
+    input[type="password"], input[type="text"], textarea, select {
       font: inherit;
       background: var(--bg);
       color: var(--text);
@@ -152,8 +150,9 @@
       border-radius: 10px;
       padding: 10px 12px;
       outline: none;
+      max-width: 100%;
     }
-    input:focus, textarea:focus { border-color: var(--accent); }
+    input:focus, textarea:focus, select:focus { border-color: var(--accent); }
     .error-text { color: var(--err); font-size: 13px; min-height: 18px; }
 
     #chat-screen {
@@ -161,14 +160,16 @@
       display: none;
       flex-direction: column;
       min-height: 0;
+      width: 100%;
     }
     #messages {
       flex: 1;
       overflow-y: auto;
-      padding: 16px;
+      overflow-x: hidden;
+      padding: 12px;
       display: flex;
       flex-direction: column;
-      gap: 12px;
+      gap: 10px;
       max-width: 860px;
       width: 100%;
       margin: 0 auto;
@@ -179,15 +180,17 @@
       margin: auto 0;
       font-size: 14px;
       line-height: 1.6;
+      padding: 0 12px;
     }
     .msg {
-      max-width: 82%;
-      padding: 10px 14px;
+      max-width: 88%;
+      padding: 10px 12px;
       border-radius: 14px;
       border: 1px solid var(--border);
       white-space: pre-wrap;
       word-break: break-word;
-      line-height: 1.5;
+      overflow-wrap: anywhere;
+      line-height: 1.45;
       font-size: 14px;
     }
     .msg.user {
@@ -201,11 +204,41 @@
       background: var(--agent-bg);
       border-bottom-left-radius: 4px;
     }
+    .project-tag {
+      display: inline-block;
+      font-size: 10px;
+      color: #a9c6ff;
+      background: rgba(79, 140, 255, 0.16);
+      border: 1px solid rgba(79, 140, 255, 0.25);
+      border-radius: 6px;
+      padding: 1px 6px;
+      margin-bottom: 6px;
+      max-width: 100%;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .msg-images {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-top: 8px;
+    }
+    .msg-images img {
+      max-width: 100%;
+      max-height: 240px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      cursor: zoom-in;
+      object-fit: cover;
+      background: var(--bg);
+    }
     .msg-meta {
       display: flex;
+      flex-wrap: wrap;
       align-items: center;
       justify-content: space-between;
-      gap: 10px;
+      gap: 6px;
       font-size: 11px;
       color: var(--muted);
       margin-top: 6px;
@@ -226,39 +259,148 @@
     footer {
       background: var(--panel);
       border-top: 1px solid var(--border);
-      padding: 12px 16px;
+      padding: 8px 10px max(10px, env(safe-area-inset-bottom));
+      width: 100%;
+      flex-shrink: 0;
+    }
+    .project-bar {
+      max-width: 860px;
+      margin: 0 auto 6px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+      font-size: 12px;
+      color: var(--muted);
+    }
+    #project-select {
+      font-size: 13px;
+      padding: 5px 8px;
+      flex: 1;
+      min-width: 140px;
+      max-width: 100%;
+    }
+    #custom-project {
+      display: none;
+      font-size: 13px;
+      padding: 5px 8px;
+      flex: 1;
+      min-width: 140px;
+    }
+    #pending-attachments {
+      max-width: 860px;
+      margin: 0 auto 6px;
+      display: none;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+    .att-chip {
+      position: relative;
+      display: inline-flex;
+      align-items: center;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      overflow: hidden;
+      background: var(--bg);
+    }
+    .att-chip img {
+      width: 52px;
+      height: 52px;
+      object-fit: cover;
+      display: block;
+    }
+    .att-chip button {
+      position: absolute;
+      top: 2px;
+      right: 2px;
+      width: 18px;
+      height: 18px;
+      padding: 0;
+      border-radius: 50%;
+      background: rgba(0, 0, 0, 0.78);
+      color: #fff;
+      border: none;
+      font-size: 12px;
+      line-height: 18px;
+      text-align: center;
     }
     .composer {
       max-width: 860px;
       margin: 0 auto;
       display: flex;
-      gap: 10px;
+      gap: 6px;
       align-items: flex-end;
+      width: 100%;
+    }
+    #attach-btn {
+      height: 44px;
+      width: 44px;
+      padding: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 19px;
+      flex-shrink: 0;
     }
     #input {
       flex: 1;
+      min-width: 0;
       resize: none;
       min-height: 44px;
-      max-height: 160px;
-      line-height: 1.4;
+      max-height: 130px;
+      line-height: 1.35;
+      font-size: 16px;
+      padding: 10px 12px;
     }
     #send-btn {
       height: 44px;
-      padding: 0 18px;
+      padding: 0 14px;
+      font-size: 14px;
+      flex-shrink: 0;
     }
     .hidden { display: none !important; }
+
+    #lightbox {
+      position: fixed;
+      inset: 0;
+      background: rgba(0, 0, 0, 0.9);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      padding: 16px;
+      z-index: 1000;
+      cursor: zoom-out;
+    }
+    #lightbox.open { display: flex; }
+    #lightbox img {
+      max-width: 100%;
+      max-height: 100%;
+      border-radius: 8px;
+      object-fit: contain;
+    }
+
+    @media (min-width: 640px) {
+      header { padding: 12px 16px; }
+      .connector-bar { width: auto; order: 2; }
+      .header-actions { order: 3; }
+      .msg { max-width: 78%; font-size: 14px; }
+      #messages { padding: 16px; gap: 12px; }
+      #input { font-size: 14px; }
+    }
   </style>
 </head>
 <body>
   <header>
     <div class="brand">
       <span id="status-dot" class="dot" title="Disconnected"></span>
-      <span>Antigravity Chat Connector</span>
-      <span id="connector-pill" class="connector-pill hidden">Connector: offline</span>
+      <span class="brand-title">Antigravity Chat</span>
     </div>
     <div id="header-actions" class="header-actions hidden">
       <button id="clear-btn" title="Clear chat history">Clear</button>
       <button id="logout-btn" title="Change secret token">Lock</button>
+    </div>
+    <div id="connector-bar" class="connector-bar hidden">
+      <span id="connector-pill" class="connector-pill">Connector: offline</span>
     </div>
   </header>
 
@@ -280,24 +422,32 @@
         <select id="project-select">
           <option value="">Default (connector config)</option>
         </select>
-        <input id="custom-project" type="text" placeholder="Optional project name/folder" style="display:none; font-size:12px; padding:4px 8px; width:200px;" />
+        <input id="custom-project" type="text" placeholder="Type project name/folder" />
       </div>
+      <div id="pending-attachments"></div>
       <form class="composer" id="composer-form">
-        <textarea id="input" rows="1" placeholder="Type a task for your local Antigravity agent... (Enter to send, Shift+Enter for newline)"></textarea>
+        <input id="file-input" type="file" accept="image/*" multiple class="hidden" />
+        <button id="attach-btn" type="button" title="Attach screenshot or image">📎</button>
+        <textarea id="input" rows="1" placeholder="Type a task..."></textarea>
         <button id="send-btn" type="submit" class="primary">Send</button>
       </form>
     </footer>
   </section>
+
+  <div id="lightbox"><img id="lightbox-img" alt="Preview" /></div>
 
   <script>
     const TOKEN_KEY = 'ag_chat_connector_token';
     let token = localStorage.getItem(TOKEN_KEY) || '';
     let eventSource = null;
     const messageMap = new Map();
+    let knownProjects = [];
+    let pendingFiles = []; // { file, previewUrl }
 
     const authScreen = document.getElementById('auth-screen');
     const chatScreen = document.getElementById('chat-screen');
     const headerActions = document.getElementById('header-actions');
+    const connectorBar = document.getElementById('connector-bar');
     const statusDot = document.getElementById('status-dot');
     const authForm = document.getElementById('auth-form');
     const tokenInput = document.getElementById('token-input');
@@ -311,10 +461,35 @@
     const connectorPill = document.getElementById('connector-pill');
     const projectSelect = document.getElementById('project-select');
     const customProject = document.getElementById('custom-project');
-    let knownProjects = [];
+    const attachBtn = document.getElementById('attach-btn');
+    const fileInput = document.getElementById('file-input');
+    const pendingAttachmentsEl = document.getElementById('pending-attachments');
+    const lightbox = document.getElementById('lightbox');
+    const lightboxImg = document.getElementById('lightbox-img');
+
+    function setDot(state, title) {
+      statusDot.className = 'dot' + (state ? ' ' + state : '');
+      statusDot.title = title;
+    }
+
+    function formatTime(iso) {
+      try {
+        return new Date(iso).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+      } catch {
+        return '';
+      }
+    }
+
+    function mediaUrl(url) {
+      if (!url) return '';
+      if (url.startsWith('/api/media/')) {
+        return url + (url.includes('?') ? '&' : '?') + 'token=' + encodeURIComponent(token);
+      }
+      return url;
+    }
 
     function updateConnectorUI(info) {
-      connectorPill.classList.remove('hidden');
+      connectorBar.classList.remove('hidden');
       if (info && info.online) {
         const label = info.defaultProject ? ` · ${info.defaultProject}` : '';
         connectorPill.textContent = `Connector: online${label}`;
@@ -349,22 +524,50 @@
       }
     }
 
-    projectSelect.addEventListener('change', () => {
-      customProject.style.display = projectSelect.value === '__custom__' ? 'inline-block' : 'none';
-      if (projectSelect.value === '__custom__') customProject.focus();
-    });
-
-    function setDot(state, title) {
-      statusDot.className = 'dot' + (state ? ' ' + state : '');
-      statusDot.title = title;
+    function renderPendingAttachments() {
+      if (pendingFiles.length === 0) {
+        pendingAttachmentsEl.style.display = 'none';
+        pendingAttachmentsEl.innerHTML = '';
+        return;
+      }
+      pendingAttachmentsEl.style.display = 'flex';
+      pendingAttachmentsEl.innerHTML = '';
+      pendingFiles.forEach((item, idx) => {
+        const chip = document.createElement('div');
+        chip.className = 'att-chip';
+        const img = document.createElement('img');
+        img.src = item.previewUrl;
+        img.alt = item.file.name;
+        const rm = document.createElement('button');
+        rm.type = 'button';
+        rm.textContent = '×';
+        rm.addEventListener('click', () => {
+          URL.revokeObjectURL(item.previewUrl);
+          pendingFiles.splice(idx, 1);
+          renderPendingAttachments();
+        });
+        chip.appendChild(img);
+        chip.appendChild(rm);
+        pendingAttachmentsEl.appendChild(chip);
+      });
     }
 
-    function formatTime(iso) {
-      try {
-        return new Date(iso).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-      } catch {
-        return '';
+    function addFiles(fileList) {
+      for (const file of Array.from(fileList || [])) {
+        if (!file.type.startsWith('image/')) continue;
+        if (pendingFiles.length >= 6) break;
+        pendingFiles.push({ file, previewUrl: URL.createObjectURL(file) });
       }
+      renderPendingAttachments();
+    }
+
+    function fileToBase64(file) {
+      return new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || ''));
+        reader.onerror = () => reject(new Error('Failed to read image'));
+        reader.readAsDataURL(file);
+      });
     }
 
     function renderMessages() {
@@ -372,7 +575,7 @@
         (a, b) => new Date(a.createdAt) - new Date(b.createdAt)
       );
       if (list.length === 0) {
-        messagesEl.innerHTML = '<div class="empty">No messages yet.<br/>Send a task below and your local connector will pick it up and post the report here.</div>';
+        messagesEl.innerHTML = '<div class="empty">No messages yet.<br/>Send a task or screenshot below and your local connector will pick it up and post the report here.</div>';
         return;
       }
       messagesEl.innerHTML = '';
@@ -387,14 +590,33 @@
           div.appendChild(proj);
         }
 
-        const textEl = document.createElement('div');
-        textEl.textContent = m.text;
-        div.appendChild(textEl);
+        if (m.text) {
+          const textEl = document.createElement('div');
+          textEl.textContent = m.text;
+          div.appendChild(textEl);
+        }
+
+        if (Array.isArray(m.attachments) && m.attachments.length > 0) {
+          const imgsWrap = document.createElement('div');
+          imgsWrap.className = 'msg-images';
+          for (const att of m.attachments) {
+            const img = document.createElement('img');
+            img.src = mediaUrl(att.url);
+            img.alt = att.filename || 'attachment';
+            img.loading = 'lazy';
+            img.addEventListener('click', () => {
+              lightboxImg.src = img.src;
+              lightbox.classList.add('open');
+            });
+            imgsWrap.appendChild(img);
+          }
+          div.appendChild(imgsWrap);
+        }
 
         const meta = document.createElement('div');
         meta.className = 'msg-meta';
         const time = document.createElement('span');
-        const convSuffix = m.conversationId ? ` · conv ${m.conversationId.slice(0, 8)}` : '';
+        const convSuffix = m.conversationId ? ` · ${m.conversationId.slice(0, 8)}` : '';
         time.textContent = (m.role === 'user' ? 'You' : 'Antigravity') + ' · ' + formatTime(m.createdAt) + convSuffix;
         meta.appendChild(time);
 
@@ -474,7 +696,6 @@
         renderMessages();
         updateConnectorUI(conn);
         connectStream();
-        inputEl.focus();
       } catch (err) {
         authError.textContent = err.message || 'Unable to unlock.';
         setDot('error', 'Locked');
@@ -490,10 +711,40 @@
       token = '';
       chatScreen.style.display = 'none';
       headerActions.classList.add('hidden');
+      connectorBar.classList.add('hidden');
       authScreen.style.display = 'flex';
       authError.textContent = reason;
       setDot('', 'Locked');
     }
+
+    projectSelect.addEventListener('change', () => {
+      customProject.style.display = projectSelect.value === '__custom__' ? 'block' : 'none';
+      if (projectSelect.value === '__custom__') customProject.focus();
+    });
+
+    attachBtn.addEventListener('click', () => fileInput.click());
+    fileInput.addEventListener('change', () => {
+      addFiles(fileInput.files);
+      fileInput.value = '';
+    });
+
+    inputEl.addEventListener('paste', (e) => {
+      const items = e.clipboardData && e.clipboardData.items;
+      if (!items) return;
+      const files = [];
+      for (const item of items) {
+        if (item.kind === 'file' && item.type.startsWith('image/')) {
+          const f = item.getAsFile();
+          if (f) files.push(f);
+        }
+      }
+      if (files.length > 0) addFiles(files);
+    });
+
+    lightbox.addEventListener('click', () => {
+      lightbox.classList.remove('open');
+      lightboxImg.src = '';
+    });
 
     authForm.addEventListener('submit', async (e) => {
       e.preventDefault();
@@ -505,31 +756,58 @@
     composerForm.addEventListener('submit', async (e) => {
       e.preventDefault();
       const text = inputEl.value.trim();
-      if (!text) return;
+      if (!text && pendingFiles.length === 0) return;
+
       let project = '';
       let projectId = '';
+      let projectPath = '';
       if (projectSelect.value === '__custom__') {
         project = customProject.value.trim();
       } else if (projectSelect.value) {
         const match = knownProjects.find((p) => (p.id || p.name) === projectSelect.value);
         project = match ? (match.name || match.id) : projectSelect.value;
         projectId = match && match.id ? match.id : '';
+        projectPath = match && match.path ? match.path : '';
       }
+
       sendBtn.disabled = true;
+      attachBtn.disabled = true;
+      const oldLabel = sendBtn.textContent;
       try {
+        const attachments = [];
+        if (pendingFiles.length > 0) {
+          sendBtn.textContent = 'Uploading...';
+          for (const item of pendingFiles) {
+            const dataBase64 = await fileToBase64(item.file);
+            const up = await api('/api/upload', {
+              method: 'POST',
+              body: JSON.stringify({
+                filename: item.file.name || 'screenshot.png',
+                contentType: item.file.type || 'image/png',
+                dataBase64,
+              }),
+            });
+            if (up.attachment) attachments.push(up.attachment);
+          }
+        }
+
         const data = await api('/api/messages', {
           method: 'POST',
-          body: JSON.stringify({ text, project, projectId }),
+          body: JSON.stringify({ text, project, projectId, projectPath, attachments }),
         });
         messageMap.set(data.message.id, data.message);
         renderMessages();
         inputEl.value = '';
         inputEl.style.height = 'auto';
+        pendingFiles.forEach((f) => URL.revokeObjectURL(f.previewUrl));
+        pendingFiles = [];
+        renderPendingAttachments();
       } catch (err) {
         alert(err.message);
       } finally {
+        sendBtn.textContent = oldLabel;
         sendBtn.disabled = false;
-        inputEl.focus();
+        attachBtn.disabled = false;
       }
     });
 
@@ -542,7 +820,7 @@
 
     inputEl.addEventListener('input', () => {
       inputEl.style.height = 'auto';
-      inputEl.style.height = Math.min(inputEl.scrollHeight, 160) + 'px';
+      inputEl.style.height = Math.min(inputEl.scrollHeight, 130) + 'px';
     });
 
     clearBtn.addEventListener('click', async () => {
