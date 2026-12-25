@@ -1,0 +1,11 @@
+services:
+  - type: web
+    name: antigravity-chat-connector
+    runtime: node
+    plan: free
+    buildCommand: ""
+    startCommand: node server.js
+    healthCheckPath: /health
+    envVars:
+      - key: SHARED_SECRET
+        generateValue: true
