@@ -3,6 +3,15 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const { createS3Client } = require('./s3');
+const packageJson = require('./package.json');
+
+/* =====================================================================
+   Antigravity Chat Connector — Relay Server v2 (hardened)
+   - Persistent chat history on S3 (survives Render free-tier restarts)
+   - Atomic local writes + debounced S3 sync
+   - Rate limiting, input validation, strict auth on all /api routes
+   - SSE live updates with keep-alive
+   ===================================================================== */
 
 // Minimal .env loader for local development (no external deps)
 function loadDotEnv() {
@@ -27,6 +36,7 @@ function loadDotEnv() {
 
 loadDotEnv();
 
+const APP_VERSION = packageJson.version;
 const PORT = Number(process.env.PORT) || 3000;
 const SHARED_SECRET = process.env.SHARED_SECRET || '';
 const DATA_DIR = path.join(__dirname, 'data');
@@ -34,17 +44,15 @@ const DATA_FILE = path.join(DATA_DIR, 'messages.json');
 const PUBLIC_DIR = path.join(__dirname, 'public');
 const CONNECTOR_STALE_MS = 35000;
 const MAX_TEXT_LENGTH = 50000;
+const MAX_MESSAGES = 500;
 const MAX_FIELD_LENGTH = 500;
+const S3_SYNC_KEY = 'data/messages.json';
+const S3_SYNC_DEBOUNCE_MS = 3000;
+const RATE_LIMIT_MAX = 60;      // requests per window per IP on /api/*
+const RATE_LIMIT_WINDOW_MS = 60000;
 const SAFE_IMAGE_TYPES = new Set([
-  'image/png',
-  'image/jpeg',
-  'image/jpg',
-  'image/webp',
-  'image/gif',
-  'image/bmp',
-  'image/avif',
-  'image/heic',
-  'image/heif',
+  'image/png', 'image/jpeg', 'image/jpg', 'image/webp',
+  'image/gif', 'image/bmp', 'image/avif', 'image/heic', 'image/heif',
 ]);
 const s3 = createS3Client();
 
@@ -59,14 +67,42 @@ if (!SHARED_SECRET) {
   console.warn('[WARN] SHARED_SECRET is not set! Set SHARED_SECRET in your environment or .env file.');
 }
 if (!s3.enabled) {
-  console.warn('[WARN] S3 is not configured. Image uploads will return 503 until S3_* env vars are set.');
+  console.warn('[WARN] S3 is not configured. Uploads and cloud history sync are disabled until S3_* env vars are set.');
 }
 
-// Persistent message store
+/* ---------------- rate limiting (in-memory, per IP) ---------------- */
+
+const rateBuckets = new Map();
+
+function rateLimit(req, res) {
+  const ip = req.socket.remoteAddress || 'unknown';
+  const now = Date.now();
+  let bucket = rateBuckets.get(ip);
+  if (!bucket || now > bucket.resetAt) {
+    bucket = { count: 0, resetAt: now + RATE_LIMIT_WINDOW_MS };
+    rateBuckets.set(ip, bucket);
+  }
+  bucket.count += 1;
+  if (rateBuckets.size > 1000) {
+    for (const [key, b] of rateBuckets) {
+      if (now > b.resetAt) rateBuckets.delete(key);
+    }
+  }
+  if (bucket.count > RATE_LIMIT_MAX) {
+    sendJson(res, 429, { error: 'Too many requests. Slow down.' });
+    return false;
+  }
+  return true;
+}
+
+/* ---------------- message store (local + S3) ---------------- */
+
 let messages = [];
 let connectorStatus = null;
 let lastConnectorOnline = false;
 const sseClients = new Set();
+let s3SyncTimer = null;
+let s3SyncRunning = false;
 
 function isConnectorOnline() {
   return Boolean(
@@ -74,31 +110,85 @@ function isConnectorOnline() {
   );
 }
 
-function loadMessages() {
+function normalizeMessages(raw) {
+  if (!Array.isArray(raw)) return [];
+  return raw.filter((m) => m && typeof m.id === 'string' && typeof m.role === 'string');
+}
+
+function loadLocalMessages() {
   try {
     if (fs.existsSync(DATA_FILE)) {
-      const raw = fs.readFileSync(DATA_FILE, 'utf8');
-      const parsed = JSON.parse(raw);
-      if (Array.isArray(parsed)) {
-        messages = parsed;
-      }
+      messages = normalizeMessages(JSON.parse(fs.readFileSync(DATA_FILE, 'utf8')));
     }
   } catch (err) {
-    console.error('[ERROR] Failed to load messages:', err.message);
+    console.error('[ERROR] Failed to load local messages:', err.message);
     messages = [];
   }
 }
 
-function saveMessages() {
+async function loadCloudMessages() {
+  if (!s3.enabled) return;
+  try {
+    const obj = await s3.getObject(S3_SYNC_KEY);
+    const cloud = normalizeMessages(JSON.parse(obj.buffer.toString('utf8')));
+    // Merge by id (union), keep the newest copy of each message
+    const map = new Map();
+    for (const m of [...messages, ...cloud]) {
+      const prev = map.get(m.id);
+      if (!prev || new Date(m.updatedAt || m.createdAt) > new Date(prev.updatedAt || prev.createdAt)) {
+        map.set(m.id, m);
+      }
+    }
+    messages = Array.from(map.values()).sort(
+      (a, b) => new Date(a.createdAt) - new Date(b.createdAt)
+    );
+    console.log(`[STORE] Loaded/merged ${cloud.length} cloud + local messages (total ${messages.length})`);
+    saveMessages(false);
+  } catch (err) {
+    if (!String(err.message).includes('404')) {
+      console.warn('[WARN] Could not load cloud history:', err.message);
+    }
+  }
+}
+
+function saveMessages(syncToS3 = true) {
   try {
     fs.mkdirSync(DATA_DIR, { recursive: true });
+    if (messages.length > MAX_MESSAGES) {
+      messages = messages.slice(-MAX_MESSAGES);
+    }
     const tmpFile = `${DATA_FILE}.tmp`;
     fs.writeFileSync(tmpFile, JSON.stringify(messages, null, 2), 'utf8');
     fs.renameSync(tmpFile, DATA_FILE);
   } catch (err) {
     console.error('[ERROR] Failed to save messages:', err.message);
   }
+  if (syncToS3) scheduleS3Sync();
 }
+
+function scheduleS3Sync() {
+  if (!s3.enabled) return;
+  if (s3SyncTimer) clearTimeout(s3SyncTimer);
+  s3SyncTimer = setTimeout(syncToS3, S3_SYNC_DEBOUNCE_MS);
+}
+
+async function syncToS3() {
+  if (!s3.enabled || s3SyncRunning) return;
+  s3SyncRunning = true;
+  try {
+    await s3.putObject(
+      S3_SYNC_KEY,
+      Buffer.from(JSON.stringify(messages), 'utf8'),
+      'application/json'
+    );
+  } catch (err) {
+    console.warn('[WARN] S3 history sync failed:', err.message);
+  } finally {
+    s3SyncRunning = false;
+  }
+}
+
+/* ---------------- helpers ---------------- */
 
 function broadcast(event, payload) {
   const data = `event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`;
@@ -240,6 +330,7 @@ function serveStatic(req, res, pathname, headOnly = false) {
     '.css': 'text/css; charset=utf-8',
     '.js': 'application/javascript; charset=utf-8',
     '.json': 'application/json; charset=utf-8',
+    '.webmanifest': 'application/manifest+json; charset=utf-8',
     '.svg': 'image/svg+xml',
     '.png': 'image/png',
     '.jpg': 'image/jpeg',
@@ -260,9 +351,8 @@ function serveStatic(req, res, pathname, headOnly = false) {
   fs.createReadStream(fullPath).pipe(res);
 }
 
-loadMessages();
+/* ---------------- notify clients when connector goes offline ---------------- */
 
-// Notify SSE clients if connector transitions from online to offline due to stale heartbeat
 setInterval(() => {
   if (!connectorStatus || sseClients.size === 0) return;
   const online = isConnectorOnline();
@@ -271,6 +361,8 @@ setInterval(() => {
     broadcast('connector', { online: false, s3Enabled: s3.enabled, ...connectorStatus });
   }
 }, 10000).unref();
+
+/* ---------------- HTTP server ---------------- */
 
 const server = http.createServer(async (req, res) => {
   let urlObj;
@@ -289,8 +381,10 @@ const server = http.createServer(async (req, res) => {
       const running = messages.filter((m) => m.role === 'user' && m.status === 'running').length;
       const payload = {
         status: 'ok',
+        version: APP_VERSION,
         configured: Boolean(SHARED_SECRET),
         s3Enabled: s3.enabled,
+        connectorOnline: isConnectorOnline(),
         total: messages.length,
         pending,
         running,
@@ -304,10 +398,11 @@ const server = http.createServer(async (req, res) => {
 
     // All /api/* endpoints require the shared secret token
     if (pathname.startsWith('/api/')) {
+      if (!rateLimit(req, res)) return;
       if (!requireAuth(req, res, urlObj)) return;
 
       if (method === 'POST' && pathname === '/api/auth/verify') {
-        return sendJson(res, 200, { ok: true, s3Enabled: s3.enabled });
+        return sendJson(res, 200, { ok: true, s3Enabled: s3.enabled, version: APP_VERSION });
       }
 
       if (method === 'POST' && pathname === '/api/upload') {
@@ -379,7 +474,7 @@ const server = http.createServer(async (req, res) => {
 
       if (method === 'GET' && pathname === '/api/connector/status') {
         const online = isConnectorOnline();
-        return sendJson(res, 200, { online, s3Enabled: s3.enabled, ...(connectorStatus || {}) });
+        return sendJson(res, 200, { online, s3Enabled: s3.enabled, version: APP_VERSION, ...(connectorStatus || {}) });
       }
 
       if (method === 'POST' && pathname === '/api/connector/heartbeat') {
@@ -387,7 +482,7 @@ const server = http.createServer(async (req, res) => {
         connectorStatus = {
           lastSeen: new Date().toISOString(),
           defaultProject: typeof body.defaultProject === 'string' ? body.defaultProject.slice(0, MAX_FIELD_LENGTH) : '',
-          projects: Array.isArray(body.projects) ? body.projects : [],
+          projects: Array.isArray(body.projects) ? body.projects.slice(0, 100) : [],
           machine: typeof body.machine === 'string' ? body.machine.slice(0, MAX_FIELD_LENGTH) : '',
         };
         lastConnectorOnline = true;
@@ -396,7 +491,7 @@ const server = http.createServer(async (req, res) => {
       }
 
       if (method === 'GET' && pathname === '/api/messages') {
-        return sendJson(res, 200, { messages });
+        return sendJson(res, 200, { messages, version: APP_VERSION });
       }
 
       if (method === 'DELETE' && pathname === '/api/messages') {
@@ -453,7 +548,7 @@ const server = http.createServer(async (req, res) => {
         }
         const body = await readJsonBody(req).catch(() => ({}));
         msg.status = 'running';
-        if (body.conversationId) msg.conversationId = String(body.conversationId);
+        if (body.conversationId) msg.conversationId = String(body.conversationId).slice(0, MAX_FIELD_LENGTH);
         msg.updatedAt = new Date().toISOString();
         saveMessages();
         broadcast('update', msg);
@@ -477,7 +572,7 @@ const server = http.createServer(async (req, res) => {
         }
         const finalStatus = body.status === 'error' ? 'error' : 'done';
         parent.status = finalStatus;
-        if (body.conversationId) parent.conversationId = String(body.conversationId);
+        if (body.conversationId) parent.conversationId = String(body.conversationId).slice(0, MAX_FIELD_LENGTH);
         parent.updatedAt = new Date().toISOString();
 
         const reply = {
@@ -487,7 +582,7 @@ const server = http.createServer(async (req, res) => {
           text: text || '(See attached image)',
           attachments,
           status: finalStatus,
-          conversationId: body.conversationId ? String(body.conversationId) : parent.conversationId,
+          conversationId: body.conversationId ? String(body.conversationId).slice(0, MAX_FIELD_LENGTH) : parent.conversationId,
           createdAt: new Date().toISOString(),
           updatedAt: new Date().toISOString(),
         };
@@ -506,7 +601,7 @@ const server = http.createServer(async (req, res) => {
           'X-Accel-Buffering': 'no',
           'Referrer-Policy': 'no-referrer',
         });
-        res.write(`event: connected\ndata: ${JSON.stringify({ at: new Date().toISOString() })}\n\n`);
+        res.write(`event: connected\ndata: ${JSON.stringify({ at: new Date().toISOString(), version: APP_VERSION })}\n\n`);
         sseClients.add(res);
         const keepAlive = setInterval(() => {
           try {
@@ -548,6 +643,10 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
+/* ---------------- boot ---------------- */
+
+loadLocalMessages();
 server.listen(PORT, () => {
-  console.log(`Antigravity Chat Connector server listening on http://localhost:${PORT}`);
+  console.log(`Antigravity Chat Connector v${APP_VERSION} listening on http://localhost:${PORT}`);
+  loadCloudMessages();
 });

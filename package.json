@@ -1,6 +1,6 @@
 {
   "name": "antigravity-chat-connector",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "description": "Personal Render-hosted chat relay and local Antigravity connector",
   "main": "server.js",
   "scripts": {
